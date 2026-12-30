@@ -56,18 +56,22 @@ jobs:
           rm -rf build
 
       - name: Generate debian/changelog if absent
+        shell: bash
         run: |
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            RAW_TAG="${GITHUB_REF_NAME#v}"
-            PKG_VER="${RAW_TAG}-1"
-            RELEASE_TAG="${GITHUB_REF_NAME}"
-            RELEASE_NAME="Cutie Photos ${GITHUB_REF_NAME}"
-          else
-            PKG_VER="1.0.0~git$(date -u +%Y%m%d).${SHORT_SHA}-1"
-            RELEASE_TAG="latest"
-            RELEASE_NAME="Cutie Photos (${SHORT_SHA})"
-          fi
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+          case "${GITHUB_REF}" in
+            refs/tags/*)
+              RAW_TAG="${GITHUB_REF_NAME#v}"
+              PKG_VER="${RAW_TAG}-1"
+              RELEASE_TAG="${GITHUB_REF_NAME}"
+              RELEASE_NAME="Cutie Photos ${GITHUB_REF_NAME}"
+              ;;
+            *)
+              PKG_VER="1.0.0~git$(date -u +%Y%m%d).${SHORT_SHA}-1"
+              RELEASE_TAG="latest"
+              RELEASE_NAME="Cutie Photos (${SHORT_SHA})"
+              ;;
+          esac
 
           echo "PKG_VER=${PKG_VER}" >> "${GITHUB_ENV}"
           echo "RELEASE_TAG=${RELEASE_TAG}" >> "${GITHUB_ENV}"
