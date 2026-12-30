@@ -3,7 +3,7 @@
 DEB_HOST_MULTIARCH ?= $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
 
 export QT_SELECT := qt6
-
+export QT_QPA_PLATFORM := offscreen
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 
 %:

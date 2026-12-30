@@ -14,6 +14,7 @@ Item {
 
     signal closed()
     signal saved(string savedPath, bool isCopy)
+    signal saveFailed(string message)
 
     visible: opacity > 0.01
     opacity: isOpen ? 1.0 : 0.0
@@ -423,21 +424,25 @@ Item {
         visible: editorRoot.exportDialogVisible
         onCancelRequested: editorRoot.exportDialogVisible = false
         onSaveCopyRequested: function(fmt, resizeMode, quality) {
-            editorRoot.exportDialogVisible = false
             var savedPath = photoEditor.saveCopyWithOptions(fmt, resizeMode, quality)
             if (savedPath !== "") {
+                editorRoot.exportDialogVisible = false
                 photoModel.notifyFileModified(savedPath)
                 editorRoot.saved(savedPath, true)
                 editorRoot.finishClose()
+            } else {
+                editorRoot.saveFailed(qsTr("Could not save edited copy"))
             }
         }
-        onOverwriteRequested: {
-            editorRoot.exportDialogVisible = false
+        onOverwriteRequested: function(resizeMode, quality) {
             var path = photoEditor.sourcePath
-            if (photoEditor.saveOverwrite()) {
+            if (photoEditor.saveOverwriteWithOptions(resizeMode, quality)) {
+                editorRoot.exportDialogVisible = false
                 photoModel.notifyFileModified(path)
                 editorRoot.saved(path, false)
                 editorRoot.finishClose()
+            } else {
+                editorRoot.saveFailed(qsTr("Could not overwrite original photo"))
             }
         }
     }

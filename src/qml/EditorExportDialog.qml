@@ -9,9 +9,34 @@ Rectangle {
     property string selectedResize: "original"
     property int selectedQuality: 92
 
+    readonly property var availableFormats: {
+        var all = [
+            { key: "jpg",  label: "JPG" },
+            { key: "png",  label: "PNG" },
+            { key: "webp", label: "WebP" }
+        ]
+        var writable = photoEditor.writableFormats
+        var filtered = []
+        for (var i = 0; i < all.length; ++i) {
+            if (writable.indexOf(all[i].key) !== -1)
+                filtered.push(all[i])
+        }
+        return filtered.length > 0 ? filtered : [{ key: "jpg", label: "JPG" }]
+    }
+
+    onAvailableFormatsChanged: {
+        var ok = false
+        for (var i = 0; i < availableFormats.length; ++i) {
+            if (availableFormats[i].key === selectedFormat)
+                ok = true
+        }
+        if (!ok && availableFormats.length > 0)
+            selectedFormat = availableFormats[0].key
+    }
+
     signal cancelRequested()
     signal saveCopyRequested(string format, string resizeMode, int quality)
-    signal overwriteRequested()
+    signal overwriteRequested(string resizeMode, int quality)
 
     anchors.fill: parent
     color: Qt.rgba(0, 0, 0, 0.68)
@@ -44,18 +69,14 @@ Rectangle {
                 font.weight: Font.Bold
             }
 
-            // Format picker
-            CutieLabel { text: qsTr("Format"); font.pixelSize: 12; opacity: 0.75 }
+            // Format picker (for Save as Copy)
+            CutieLabel { text: qsTr("Copy Format"); font.pixelSize: 12; opacity: 0.75 }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
 
                 Repeater {
-                    model: [
-                        { key: "jpg",  label: "JPG" },
-                        { key: "png",  label: "PNG" },
-                        { key: "webp", label: "WebP" }
-                    ]
+                    model: exportOverlay.availableFormats
                     delegate: OptionPill {
                         required property var modelData
                         label: modelData.label
@@ -119,8 +140,22 @@ Rectangle {
 
             CutieButton {
                 Layout.fillWidth: true
+                enabled: photoEditor.canOverwrite
+                opacity: enabled ? 1.0 : 0.45
                 buttonText: qsTr("Overwrite Original")
-                onClicked: exportOverlay.overwriteRequested()
+                onClicked: exportOverlay.overwriteRequested(
+                    exportOverlay.selectedResize,
+                    exportOverlay.selectedQuality
+                )
+            }
+
+            CutieLabel {
+                visible: !photoEditor.canOverwrite
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                font.pixelSize: 11
+                opacity: 0.7
+                text: qsTr("Original format cannot be overwritten directly — use Save as Copy.")
             }
 
             CutieButton {

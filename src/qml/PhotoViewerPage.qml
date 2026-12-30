@@ -98,9 +98,22 @@ Item {
 
     Connections {
         target: photoModel
-        function onModelReset() {
+        function syncAfterModelChange() {
             viewerRoot.refreshTick++
+            if (!viewerRoot.isOpen)
+                return
+            if (photoModel.count === 0) {
+                viewerRoot.closeViewer()
+            } else if (viewerRoot.currentIndex >= photoModel.count) {
+                viewerRoot.currentIndex = photoModel.count - 1
+                photoPager.positionViewAtIndex(viewerRoot.currentIndex, ListView.Center)
+                photoPager.currentIndex = viewerRoot.currentIndex
+            }
         }
+        function onModelReset() { syncAfterModelChange() }
+        function onRowsRemoved() { syncAfterModelChange() }
+        function onRowsInserted() { viewerRoot.refreshTick++ }
+        function onDataChanged() { viewerRoot.refreshTick++ }
     }
 
     Timer {

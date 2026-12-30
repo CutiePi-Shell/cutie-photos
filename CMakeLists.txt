@@ -7,13 +7,13 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(GNUInstallDirs)
+include(CTest)
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick Qml)
 
 qt_standard_project_setup()
 
-set(cutie-photos_SOURCES
-    src/main.cpp
+add_library(cutie-photos-core STATIC
     src/editstate.h
     src/exifparser.h
     src/exifparser.cpp
@@ -25,21 +25,45 @@ set(cutie-photos_SOURCES
     src/photoeditor.cpp
 )
 
-qt_add_resources(APP_RESOURCES
-    ${CMAKE_SOURCE_DIR}/src/qml/qml.qrc
+target_include_directories(cutie-photos-core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-qt_add_executable(cutie-photos ${cutie-photos_SOURCES} ${APP_RESOURCES})
-
-target_include_directories(cutie-photos PUBLIC src)
-
-target_link_libraries(cutie-photos PUBLIC
+target_link_libraries(cutie-photos-core PUBLIC
     Qt::Core
     Qt::Gui
     Qt::Quick
     Qt::Qml
 )
 
+qt_add_resources(APP_RESOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/qml/qml.qrc
+)
+
+qt_add_executable(cutie-photos
+    src/main.cpp
+    ${APP_RESOURCES}
+)
+
+target_link_libraries(cutie-photos PRIVATE
+    cutie-photos-core
+)
+
 install(TARGETS cutie-photos RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(FILES cutie-photos.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
 install(FILES cutie-photos.svg DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
+
+if(BUILD_TESTING)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    qt_add_executable(tst_cutie_photos
+        tests/tst_cutie_photos.cpp
+    )
+    target_link_libraries(tst_cutie_photos PRIVATE
+        cutie-photos-core
+        Qt::Test
+    )
+    add_test(NAME tst_cutie_photos COMMAND tst_cutie_photos)
+    set_tests_properties(tst_cutie_photos PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    )
+endif()

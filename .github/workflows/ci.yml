@@ -1,0 +1,88 @@
+name: Build Debian Package & Run Tests
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - cutie
+      - "cutie/**"
+    tags:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    name: CTest & Debian Package (Trixie)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie
+
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      QT_QPA_PLATFORM: offscreen
+
+    steps:
+      - name: Install base packaging tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            debhelper \
+            devscripts \
+            dpkg-dev \
+            equivs \
+            git
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Debian Build-Depends from debian/control
+        run: |
+          mk-build-deps --install --remove \
+            --tool "apt-get -o Debug::pkgProblemResolver=yes --no-install-recommends -y" \
+            debian/control
+
+      - name: Configure, build, and run unit tests (CTest)
+        run: |
+          cmake -S . -B build -DBUILD_TESTING=ON
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure --verbose
+          rm -rf build
+
+      - name: Generate debian/changelog if absent
+        run: |
+          if [ ! -f debian/changelog ]; then
+            SHORT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo local)"
+            PKG_VER="1.0.0~git$(date -u +%Y%m%d).${SHORT_SHA}-1"
+            DEBFULLNAME="Cutie CI" DEBEMAIL="ci@cutie-shell.org" \
+              dch --create --package cutie-photos \
+                  --newversion "${PKG_VER}" \
+                  --distribution trixie \
+                  "Automated CI build."
+          fi
+
+      - name: Build Debian binary package (.deb)
+        run: |
+          dpkg-buildpackage -us -uc -b
+          mkdir -p dist
+          cp -v ../*.deb ../*.buildinfo ../*.changes dist/
+          for deb in dist/*.deb; do
+            dpkg-deb --info "${deb}"
+            dpkg-deb --contents "${deb}"
+          done
+
+      - name: Upload Debian package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cutie-photos-deb
+          path: |
+            dist/*.deb
+            dist/*.buildinfo
+            dist/*.changes
+          if-no-files-found: error

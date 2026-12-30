@@ -20,9 +20,13 @@ CutiePage {
     property bool sortMenuOpen: false
     property bool albumDialogVisible: false
     property bool newAlbumDialogVisible: false
+    property string pendingConfirmAction: "" // "", "emptyTrash", "batchDelete", "deleteAlbum"
 
     readonly property bool inTrashView: photoModel.folderFilter === "trash"
-    readonly property int gridColumns: Math.max(3, Math.floor((width - 16) / 122))
+    readonly property bool inAlbumView: photoModel.folderFilter.indexOf("album:") === 0
+    readonly property string currentAlbumName: inAlbumView ? photoModel.folderFilter.slice(6) : ""
+    property int gridColumns: 3
+    readonly property bool compactGrid: gridColumns === 6
 
     // Grouped sections for timeline headers (rebuilt whenever photoModel changes)
     property var dateSections: []
@@ -67,6 +71,12 @@ CutiePage {
         return Object.keys(selectedMap).map(function(k) { return Number(k) })
     }
 
+    function rebuildSectionsPreservingScroll() {
+        var savedY = sectionList.contentY
+        rebuildSections()
+        sectionList.contentY = Math.min(savedY, Math.max(0, sectionList.contentHeight - sectionList.height))
+    }
+
     Component.onCompleted: rebuildSections()
 
     Connections {
@@ -75,8 +85,16 @@ CutiePage {
             galleryPage.clearSelection()
             galleryPage.rebuildSections()
         }
-        function onCountChanged() {
-            galleryPage.rebuildSections()
+        function onRowsInserted() {
+            galleryPage.clearSelection()
+            galleryPage.rebuildSectionsPreservingScroll()
+        }
+        function onRowsRemoved() {
+            galleryPage.clearSelection()
+            galleryPage.rebuildSectionsPreservingScroll()
+        }
+        function onDataChanged() {
+            galleryPage.rebuildSectionsPreservingScroll()
         }
     }
 
@@ -88,6 +106,7 @@ CutiePage {
         RowLayout {
             Layout.fillWidth: true
             Layout.rightMargin: 12
+            Layout.bottomMargin: 12
             spacing: 6
 
             CutiePageHeader {
@@ -95,9 +114,6 @@ CutiePage {
                 title: galleryPage.selectionMode
                     ? qsTr("%1 Selected").arg(galleryPage.selectedCount)
                     : qsTr("Photos")
-                description: galleryPage.inTrashView
-                    ? qsTr("Recently deleted (%1)").arg(photoModel.count)
-                    : (photoModel.count === 1 ? qsTr("1 image") : qsTr("%1 images").arg(photoModel.count))
             }
 
             // Search toggle
@@ -173,7 +189,7 @@ CutiePage {
             }
         }
 
-        // Horizontally scrollable filter chips: All, Pictures, Downloads, Favorites, Trash, + Custom Albums
+        // Horizontally scrollable filter chips: All, Pictures, Downloads, Favorites, Custom Albums, + Album, Trash
         Flickable {
             Layout.fillWidth: true
             Layout.leftMargin: 14
@@ -212,12 +228,6 @@ CutiePage {
                     active: photoModel.folderFilter === "favorites"
                     onClicked: photoModel.folderFilter = "favorites"
                 }
-                FilterChip {
-                    label: "🗑 " + qsTr("Trash")
-                    badge: photoModel.trashCount
-                    active: photoModel.folderFilter === "trash"
-                    onClicked: photoModel.folderFilter = "trash"
-                }
 
                 // Custom albums
                 Repeater {
@@ -237,6 +247,13 @@ CutiePage {
                     badge: -1
                     active: false
                     onClicked: galleryPage.newAlbumDialogVisible = true
+                }
+
+                FilterChip {
+                    label: "🗑 " + qsTr("Trash")
+                    badge: photoModel.trashCount
+                    active: photoModel.folderFilter === "trash"
+                    onClicked: photoModel.folderFilter = "trash"
                 }
             }
         }
@@ -282,10 +299,55 @@ CutiePage {
 
                     MouseArea {
                         anchors.fill: parent
-                        onClicked: {
-                            photoModel.emptyTrash()
-                            galleryPage.toastRequested(qsTr("Trash emptied"))
-                        }
+                        onClicked: galleryPage.pendingConfirmAction = "emptyTrash"
+                    }
+                }
+            }
+        }
+
+        // Custom album banner with Delete Album action
+        Rectangle {
+            visible: galleryPage.inAlbumView
+            Layout.fillWidth: true
+            Layout.leftMargin: 14
+            Layout.rightMargin: 14
+            Layout.bottomMargin: 8
+            Layout.preferredHeight: 40
+            radius: 10
+            color: Atmosphere.secondaryAlphaColor
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 10
+
+                CutieLabel {
+                    Layout.fillWidth: true
+                    text: "📁 " + galleryPage.currentAlbumName
+                    font.pixelSize: 13
+                    font.weight: Font.Bold
+                    elide: Text.ElideRight
+                }
+
+                Rectangle {
+                    Layout.preferredHeight: 28
+                    Layout.preferredWidth: delAlbumLbl.implicitWidth + 18
+                    radius: 14
+                    color: Qt.rgba(0.85, 0.25, 0.25, 0.22)
+
+                    Text {
+                        id: delAlbumLbl
+                        anchors.centerIn: parent
+                        text: qsTr("Delete Album")
+                        font.family: "Lato"
+                        font.pixelSize: 12
+                        font.weight: Font.Bold
+                        color: "#ff6b6b"
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: galleryPage.pendingConfirmAction = "deleteAlbum"
                     }
                 }
             }
@@ -296,6 +358,45 @@ CutiePage {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
+            // Pinch in -> 6 columns, pinch out -> 3 columns
+            PinchHandler {
+                id: gridPinch
+                target: null
+                minimumRotation: 0
+                maximumRotation: 0
+                grabPermissions: PointerHandler.CanTakeOverFromAnything
+
+                property bool triggered: false
+
+                onActiveChanged: {
+                    if (active)
+                        triggered = false
+                }
+
+                onActiveScaleChanged: {
+                    if (!active || triggered)
+                        return
+                    if (activeScale < 0.8 && galleryPage.gridColumns !== 6) {
+                        galleryPage.gridColumns = 6
+                        triggered = true
+                    } else if (activeScale > 1.25 && galleryPage.gridColumns !== 3) {
+                        galleryPage.gridColumns = 3
+                        triggered = true
+                    }
+                }
+            }
+
+            // Ctrl + MouseWheel fallback for desktop testing
+            WheelHandler {
+                acceptedModifiers: Qt.ControlModifier
+                onWheel: function(event) {
+                    if (event.angleDelta.y < 0)
+                        galleryPage.gridColumns = 6
+                    else if (event.angleDelta.y > 0)
+                        galleryPage.gridColumns = 3
+                }
+            }
+
             ListView {
                 id: sectionList
                 anchors.fill: parent
@@ -303,6 +404,7 @@ CutiePage {
                 anchors.rightMargin: 8
                 clip: true
                 spacing: 10
+                interactive: !gridPinch.active
                 boundsBehavior: Flickable.DragAndOvershootBounds
                 model: galleryPage.dateSections
 
@@ -312,22 +414,43 @@ CutiePage {
                     width: sectionList.width
                     spacing: 6
 
-                    // Date timeline header (shown when sorted by date)
-                    CutieLabel {
+                    // Date timeline header with photo count on the right (shown when sorted by date)
+                    RowLayout {
                         visible: sectionBlock.modelData.title !== ""
-                        leftPadding: 6
-                        topPadding: 4
-                        text: sectionBlock.modelData.title
-                        font.pixelSize: 14
-                        font.weight: Font.Bold
-                        opacity: 0.85
+                        width: parent.width
+                        spacing: 8
+
+                        CutieLabel {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 6
+                            Layout.topMargin: 4
+                            text: sectionBlock.modelData.title
+                            font.pixelSize: 14
+                            font.weight: Font.Bold
+                            opacity: 0.85
+                            elide: Text.ElideRight
+                        }
+
+                        CutieLabel {
+                            Layout.rightMargin: 6
+                            Layout.topMargin: 4
+                            text: sectionBlock.modelData.items.length === 1
+                                ? qsTr("1 photo")
+                                : qsTr("%1 photos").arg(sectionBlock.modelData.items.length)
+                            font.pixelSize: 12
+                            opacity: 0.6
+                        }
                     }
 
                     Grid {
                         id: thumbGrid
                         width: parent.width
                         columns: galleryPage.gridColumns
-                        readonly property real tileSize: Math.floor(width / columns)
+                        readonly property real tileSize: width / columns
+
+                        move: Transition {
+                            NumberAnimation { properties: "x,y"; duration: 160; easing.type: Easing.OutCubic }
+                        }
 
                         Repeater {
                             model: sectionBlock.modelData.items
@@ -344,26 +467,27 @@ CutiePage {
                                 Rectangle {
                                     id: card
                                     anchors.fill: parent
-                                    anchors.margins: 3
-                                    radius: 10
+                                    anchors.margins: galleryPage.compactGrid ? 2 : 3
+                                    radius: galleryPage.compactGrid ? 6 : 10
                                     clip: true
                                     color: Atmosphere.secondaryAlphaColor
                                     scale: tileMouse.pressed ? 0.94 : (tileRoot.isSelected ? 0.92 : 1.0)
                                     border.color: tileRoot.isSelected ? "#3a86ff" : "transparent"
-                                    border.width: tileRoot.isSelected ? 3 : 0
+                                    border.width: tileRoot.isSelected ? (galleryPage.compactGrid ? 2 : 3) : 0
 
                                     Behavior on scale {
                                         NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
                                     }
 
                                     Image {
+                                        id: thumbImg
                                         anchors.fill: parent
                                         source: tileRoot.modelData.fileUrl
                                         sourceSize: Qt.size(256, 256)
                                         fillMode: Image.PreserveAspectCrop
                                         asynchronous: true
                                         autoTransform: true
-                                        cache: false
+                                        cache: tileRoot.modelData.revision === 0
                                         opacity: status === Image.Ready ? 1.0 : 0.0
 
                                         Behavior on opacity {
@@ -376,9 +500,9 @@ CutiePage {
                                         visible: !!tileRoot.modelData.isFavorite && !galleryPage.selectionMode
                                         anchors.top: parent.top
                                         anchors.right: parent.right
-                                        anchors.margins: 6
+                                        anchors.margins: galleryPage.compactGrid ? 3 : 6
                                         text: "★"
-                                        font.pixelSize: 14
+                                        font.pixelSize: galleryPage.compactGrid ? 11 : 14
                                         color: "#ffd166"
                                         style: Text.Outline
                                         styleColor: Qt.rgba(0, 0, 0, 0.7)
@@ -389,10 +513,10 @@ CutiePage {
                                         visible: galleryPage.selectionMode
                                         anchors.top: parent.top
                                         anchors.right: parent.right
-                                        anchors.margins: 6
-                                        width: 22
-                                        height: 22
-                                        radius: 11
+                                        anchors.margins: galleryPage.compactGrid ? 3 : 6
+                                        width: galleryPage.compactGrid ? 16 : 22
+                                        height: galleryPage.compactGrid ? 16 : 22
+                                        radius: galleryPage.compactGrid ? 8 : 11
                                         color: tileRoot.isSelected ? "#3a86ff" : Qt.rgba(0, 0, 0, 0.5)
                                         border.color: "#ffffff"
                                         border.width: 1.5
@@ -401,7 +525,7 @@ CutiePage {
                                             anchors.centerIn: parent
                                             visible: tileRoot.isSelected
                                             text: "✓"
-                                            font.pixelSize: 12
+                                            font.pixelSize: galleryPage.compactGrid ? 10 : 12
                                             font.weight: Font.Bold
                                             color: "#ffffff"
                                         }
@@ -409,7 +533,7 @@ CutiePage {
 
                                     // Subtle folder tag in All view
                                     Rectangle {
-                                        visible: photoModel.folderFilter === "all" && !galleryPage.selectionMode
+                                        visible: photoModel.folderFilter === "all" && !galleryPage.selectionMode && !galleryPage.compactGrid
                                         anchors.left: parent.left
                                         anchors.bottom: parent.bottom
                                         anchors.margins: 6
@@ -433,6 +557,7 @@ CutiePage {
                                 MouseArea {
                                     id: tileMouse
                                     anchors.fill: parent
+                                    enabled: !gridPinch.active
                                     onClicked: {
                                         if (galleryPage.selectionMode) {
                                             galleryPage.toggleSelect(tileRoot.photoIdx)
@@ -529,6 +654,16 @@ CutiePage {
                     onClicked: galleryPage.albumDialogVisible = true
                 }
                 BatchActionBtn {
+                    visible: galleryPage.inAlbumView
+                    label: qsTr("Remove")
+                    glyph: "−"
+                    onClicked: {
+                        photoModel.removeBatchFromAlbum(galleryPage.selectedIndicesList(), galleryPage.currentAlbumName)
+                        galleryPage.clearSelection()
+                        galleryPage.toastRequested(qsTr("Removed from album"))
+                    }
+                }
+                BatchActionBtn {
                     visible: !galleryPage.inTrashView
                     label: qsTr("Trash")
                     glyph: "🗑"
@@ -556,11 +691,7 @@ CutiePage {
                     label: qsTr("Delete")
                     glyph: "✕"
                     destructive: true
-                    onClicked: {
-                        var n = photoModel.deleteBatchPermanently(galleryPage.selectedIndicesList())
-                        if (n > 0)
-                            galleryPage.toastRequested(qsTr("Permanently deleted %1").arg(n))
-                    }
+                    onClicked: galleryPage.pendingConfirmAction = "batchDelete"
                 }
 
                 BatchActionBtn {
@@ -762,6 +893,88 @@ CutiePage {
         }
     }
 
+    // Destructive action confirmation dialog (Empty Trash, Permanent Batch Delete, Delete Album)
+    Rectangle {
+        anchors.fill: parent
+        z: 35
+        visible: galleryPage.pendingConfirmAction !== ""
+        color: Qt.rgba(0, 0, 0, 0.65)
+        MouseArea { anchors.fill: parent; onClicked: galleryPage.pendingConfirmAction = "" }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 40, 320)
+            height: confirmCol.implicitHeight + 36
+            radius: 16
+            color: Atmosphere.primaryColor
+            border.color: Atmosphere.secondaryAlphaColor
+            border.width: 1
+            MouseArea { anchors.fill: parent }
+
+            ColumnLayout {
+                id: confirmCol
+                anchors.fill: parent
+                anchors.margins: 18
+                spacing: 14
+
+                CutieLabel {
+                    font.pixelSize: 18
+                    font.weight: Font.Bold
+                    text: galleryPage.pendingConfirmAction === "emptyTrash"
+                        ? qsTr("Empty Trash?")
+                        : (galleryPage.pendingConfirmAction === "deleteAlbum"
+                            ? qsTr("Delete Album?")
+                            : qsTr("Delete Forever?"))
+                }
+
+                CutieLabel {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    opacity: 0.85
+                    font.pixelSize: 14
+                    text: galleryPage.pendingConfirmAction === "emptyTrash"
+                        ? qsTr("Permanently delete %1 item(s) from Trash? This cannot be undone.").arg(photoModel.count)
+                        : (galleryPage.pendingConfirmAction === "deleteAlbum"
+                            ? qsTr("Delete album \"%1\"? Photos in it will remain in your library.").arg(galleryPage.currentAlbumName)
+                            : qsTr("Permanently delete %1 selected photo(s)? This cannot be undone.").arg(galleryPage.selectedCount))
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    CutieButton {
+                        Layout.fillWidth: true
+                        buttonText: qsTr("Cancel")
+                        onClicked: galleryPage.pendingConfirmAction = ""
+                    }
+
+                    CutieButton {
+                        Layout.fillWidth: true
+                        color: "#c0392b"
+                        buttonText: qsTr("Delete")
+                        onClicked: {
+                            var act = galleryPage.pendingConfirmAction
+                            galleryPage.pendingConfirmAction = ""
+                            if (act === "emptyTrash") {
+                                photoModel.emptyTrash()
+                                galleryPage.toastRequested(qsTr("Trash emptied"))
+                            } else if (act === "deleteAlbum") {
+                                var name = galleryPage.currentAlbumName
+                                if (photoModel.deleteAlbum(name))
+                                    galleryPage.toastRequested(qsTr("Album deleted"))
+                            } else if (act === "batchDelete") {
+                                var n = photoModel.deleteBatchPermanently(galleryPage.selectedIndicesList())
+                                if (n > 0)
+                                    galleryPage.toastRequested(qsTr("Permanently deleted %1").arg(n))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Reusable small components
     component HeaderIconBtn: Rectangle {
         property string glyph: ""
@@ -770,6 +983,8 @@ CutiePage {
 
         Layout.preferredWidth: 36
         Layout.preferredHeight: 36
+        Layout.alignment: Qt.AlignBottom
+        Layout.bottomMargin: 2
         radius: 18
         color: (btnMouse.pressed || active) ? Atmosphere.secondaryColor : Atmosphere.secondaryAlphaColor
 

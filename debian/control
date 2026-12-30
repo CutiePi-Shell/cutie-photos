@@ -2,11 +2,13 @@ Source: cutie-photos
 Section: graphics
 Priority: optional
 Maintainer: Mathew Dennis <mathewdennis693@gmail.com>
-Build-Depends: pkg-kde-tools,
+Build-Depends: debhelper (>= 10),
+               pkg-kde-tools,
                cmake,
                libgles-dev,
                libxkbcommon-dev,
                qt6-base-dev,
+               qt6-image-formats-plugins,
                pkg-config,
                qt6-declarative-dev,
                qt6-tools-dev-tools,
@@ -20,4 +22,10 @@ Pre-Depends: ${misc:Pre-Depends}
 Depends: ${misc:Depends},
          ${shlibs:Depends},
          qml6-module-cutie,
+         qt6-image-formats-plugins,
+         qml6-module-qtquick,
+         qml6-module-qtquick-controls,
+         qml6-module-qtquick-layouts,
+         qml6-module-qtquick-window,
+         qml6-module-qt5compat-graphicaleffects
 Description: Cutie Photos viewer and simple photo editing app.

@@ -3,12 +3,15 @@
 
 #include "editstate.h"
 
+#include <QByteArray>
 #include <QColor>
 #include <QHash>
 #include <QImage>
 #include <QMutex>
 #include <QObject>
 #include <QQuickImageProvider>
+#include <QStringList>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVector>
 
@@ -18,6 +21,8 @@ class PhotoEditor : public QObject
     Q_OBJECT
     Q_PROPERTY(QString sourcePath READ sourcePath NOTIFY sourcePathChanged)
     Q_PROPERTY(int imageId READ imageId NOTIFY sourcePathChanged)
+    Q_PROPERTY(bool canOverwrite READ canOverwrite NOTIFY sourcePathChanged)
+    Q_PROPERTY(QStringList writableFormats READ writableFormats CONSTANT)
     Q_PROPERTY(int revision READ revision NOTIFY revisionChanged)
     Q_PROPERTY(int previewWidth READ previewWidth NOTIFY revisionChanged)
     Q_PROPERTY(int previewHeight READ previewHeight NOTIFY revisionChanged)
@@ -57,9 +62,12 @@ class PhotoEditor : public QObject
 
 public:
     explicit PhotoEditor(QObject *parent = nullptr);
+    ~PhotoEditor() override;
 
     QString sourcePath() const { return m_sourcePath; }
     int imageId() const { return m_imageId; }
+    bool canOverwrite() const;
+    QStringList writableFormats() const;
     int revision() const { return m_revision; }
     int previewWidth() const { return m_previewWidth; }
     int previewHeight() const { return m_previewHeight; }
@@ -152,6 +160,7 @@ public:
     Q_INVOKABLE QString saveCopy();
     Q_INVOKABLE QString saveCopyWithOptions(const QString &format, const QString &resizeMode, int quality);
     Q_INVOKABLE bool saveOverwrite();
+    Q_INVOKABLE bool saveOverwriteWithOptions(const QString &resizeMode, int quality);
 
     // Thread-safe snapshots used by EditorImageProvider
     QImage previewImageSnapshot() const;
@@ -168,8 +177,14 @@ signals:
 private:
     void pushUndoSnapshot(const EditState &beforeState);
     void scheduleRender();
+    void startAsyncRender();
     void renderPreviewNow();
     void updateScalar(qreal &field, qreal value, qreal minVal, qreal maxVal);
+    QPointF mapViewToFrame(qreal normX, qreal normY) const;
+    void transformOverlaysAndCrop(const std::function<QPointF(const QPointF &)> &ptMap, bool swapAspect);
+    bool writeEncodedAtomically(const QImage &image, const QString &targetPath,
+                                const QString &ext, int quality) const;
+    static QImage applyResizeOption(const QImage &src, const QString &resizeMode);
 
     QString m_sourcePath;
     int m_imageId = 0;
@@ -188,6 +203,18 @@ private:
     QImage m_originalRendered;
     QHash<QString, QImage> m_filterThumbCache;
 
+    // Geometry cache so slider ticks skip recomputing m_originalRendered when geometry is unchanged.
+    int m_cachedGeomImageId = -1;
+    int m_cachedGeomRot = 0;
+    qreal m_cachedGeomStraight = 0.0;
+    bool m_cachedGeomFlipH = false;
+    bool m_cachedGeomFlipV = false;
+    bool m_cachedGeomApplyCrop = true;
+    qreal m_cachedGeomCropX = 0.0;
+    qreal m_cachedGeomCropY = 0.0;
+    qreal m_cachedGeomCropW = 1.0;
+    qreal m_cachedGeomCropH = 1.0;
+
     int m_revision = 0;
     int m_previewWidth = 0;
     int m_previewHeight = 0;
@@ -195,6 +222,10 @@ private:
     bool m_drawingStroke = false;
 
     QTimer m_renderTimer;
+    QThreadPool m_renderPool;
+    quint64 m_renderGeneration = 0;
+    bool m_asyncBusy = false;
+    bool m_asyncPending = false;
 };
 
 class EditorImageProvider : public QQuickImageProvider

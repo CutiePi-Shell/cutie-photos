@@ -17,9 +17,10 @@ A clean, modular photo viewer and photo editor for Cutie Shell.
 - `PhotoDetailsDialog.qml`: Camera EXIF tags, file details, and live RGB histogram chart.
 - `PhotoEditorPage.qml`: Editor shell coordinating `EditorAdjustPanel.qml`, `EditorFilterPanel.qml`, `EditorTransformPanel.qml`, `EditorMarkupPanel.qml`, and `EditorExportDialog.qml`.
 
-## Building
+## Building & Testing
 
 ```bash
-cmake -B build
+cmake -B build -DBUILD_TESTING=ON
 cmake --build build
+ctest --test-dir build --output-on-failure
 ```

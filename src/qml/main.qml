@@ -51,5 +51,9 @@ CutieWindow {
                 2000
             )
         }
+
+        onSaveFailed: function(msg) {
+            mainWindow.toastHandler.show(msg, 2200)
+        }
     }
 }

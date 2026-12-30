@@ -1,25 +1,70 @@
 #include "photoeditor.h"
+#include "exifparser.h"
 #include "imagepipeline.h"
 
+#include <QBuffer>
 #include <QDir>
 #include <QFileInfo>
 #include <QImageReader>
+#include <QImageWriter>
+#include <QMetaObject>
 #include <QMutexLocker>
+#include <QSaveFile>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 namespace {
 constexpr int kMaxUndoSteps = 40;
 constexpr int kMaxPreviewDim = 1280;
 constexpr int kFilterThumbDim = 140;
+
+bool isFormatWritable(const QString &ext)
+{
+    const QByteArray fmt = ext.toLower().toLatin1();
+    const QList<QByteArray> supported = QImageWriter::supportedImageFormats();
+    return supported.contains(fmt);
 }
+} // namespace
 
 PhotoEditor::PhotoEditor(QObject *parent)
     : QObject(parent)
 {
+    m_renderPool.setMaxThreadCount(1);
+
     m_renderTimer.setSingleShot(true);
     m_renderTimer.setInterval(16);
-    connect(&m_renderTimer, &QTimer::timeout, this, &PhotoEditor::renderPreviewNow);
+    connect(&m_renderTimer, &QTimer::timeout, this, &PhotoEditor::startAsyncRender);
+}
+
+PhotoEditor::~PhotoEditor()
+{
+    m_renderTimer.stop();
+    m_renderPool.clear();
+    m_renderPool.waitForDone();
+}
+
+bool PhotoEditor::canOverwrite() const
+{
+    if (m_sourcePath.isEmpty())
+        return false;
+    const QFileInfo fi(m_sourcePath);
+    if (!fi.exists() || !fi.isWritable())
+        return false;
+    const QString ext = fi.suffix().toLower();
+    return isFormatWritable(ext);
+}
+
+QStringList PhotoEditor::writableFormats() const
+{
+    QStringList out;
+    if (isFormatWritable(QStringLiteral("jpg")) || isFormatWritable(QStringLiteral("jpeg")))
+        out.append(QStringLiteral("jpg"));
+    if (isFormatWritable(QStringLiteral("png")))
+        out.append(QStringLiteral("png"));
+    if (isFormatWritable(QStringLiteral("webp")))
+        out.append(QStringLiteral("webp"));
+    return out;
 }
 
 void PhotoEditor::pushUndoSnapshot(const EditState &beforeState)
@@ -48,6 +93,7 @@ void PhotoEditor::endBatchEdit()
         return;
     m_batchActive = false;
     pushUndoSnapshot(m_batchStartState);
+    renderPreviewNow();
 }
 
 void PhotoEditor::undo()
@@ -134,8 +180,16 @@ bool PhotoEditor::loadImage(const QString &filePath)
     if (img.isNull())
         return false;
 
+    m_renderTimer.stop();
+    m_renderPool.clear();
+    m_renderPool.waitForDone();
+    m_asyncBusy = false;
+    m_asyncPending = false;
+    ++m_renderGeneration;
+
     m_sourcePath = filePath;
     ++m_imageId;
+    m_cachedGeomImageId = -1;
     m_originalFull = img.convertToFormat(QImage::Format_ARGB32);
 
     if (m_originalFull.width() > kMaxPreviewDim || m_originalFull.height() > kMaxPreviewDim) {
@@ -145,7 +199,6 @@ bool PhotoEditor::loadImage(const QString &filePath)
         m_previewBase = m_originalFull;
     }
 
-    // Center-crop a small square thumbnail for fast live filter previews.
     const int side = std::min(m_previewBase.width(), m_previewBase.height());
     const int ox = (m_previewBase.width() - side) / 2;
     const int oy = (m_previewBase.height() - side) / 2;
@@ -196,10 +249,35 @@ void PhotoEditor::autoEnhance()
     renderPreviewNow();
 }
 
+void PhotoEditor::transformOverlaysAndCrop(const std::function<QPointF(const QPointF &)> &ptMap, bool swapAspect)
+{
+    // Transform crop box corners through ptMap so the crop region tracks the rotated/flipped photo.
+    const QPointF c1 = ptMap(QPointF(m_state.cropX, m_state.cropY));
+    const QPointF c2 = ptMap(QPointF(m_state.cropX + m_state.cropW, m_state.cropY + m_state.cropH));
+    const qreal nx = std::clamp(std::min(c1.x(), c2.x()), 0.0, 1.0);
+    const qreal ny = std::clamp(std::min(c1.y(), c2.y()), 0.0, 1.0);
+    const qreal nw = std::clamp(swapAspect ? m_state.cropH : m_state.cropW, 0.1, 1.0);
+    const qreal nh = std::clamp(swapAspect ? m_state.cropW : m_state.cropH, 0.1, 1.0);
+    m_state.cropX = std::clamp(nx, 0.0, 1.0 - nw);
+    m_state.cropY = std::clamp(ny, 0.0, 1.0 - nh);
+    m_state.cropW = nw;
+    m_state.cropH = nh;
+
+    for (MarkupStroke &stroke : m_state.strokes) {
+        for (QPointF &pt : stroke.points)
+            pt = ptMap(pt);
+    }
+    for (TextAnnotation &label : m_state.texts)
+        label.position = ptMap(label.position);
+}
+
 void PhotoEditor::rotateLeft()
 {
     const EditState before = m_state;
     m_state.rotation = (m_state.rotation + 270) % 360;
+    transformOverlaysAndCrop([](const QPointF &p) {
+        return QPointF(p.y(), 1.0 - p.x());
+    }, true);
     pushUndoSnapshot(before);
     emit parametersChanged();
     renderPreviewNow();
@@ -209,6 +287,9 @@ void PhotoEditor::rotateRight()
 {
     const EditState before = m_state;
     m_state.rotation = (m_state.rotation + 90) % 360;
+    transformOverlaysAndCrop([](const QPointF &p) {
+        return QPointF(1.0 - p.y(), p.x());
+    }, true);
     pushUndoSnapshot(before);
     emit parametersChanged();
     renderPreviewNow();
@@ -218,6 +299,10 @@ void PhotoEditor::toggleFlipHorizontal()
 {
     const EditState before = m_state;
     m_state.flipH = !m_state.flipH;
+    const bool swappedAxes = (m_state.rotation == 90 || m_state.rotation == 270);
+    transformOverlaysAndCrop([swappedAxes](const QPointF &p) {
+        return swappedAxes ? QPointF(p.x(), 1.0 - p.y()) : QPointF(1.0 - p.x(), p.y());
+    }, false);
     pushUndoSnapshot(before);
     emit parametersChanged();
     renderPreviewNow();
@@ -227,6 +312,10 @@ void PhotoEditor::toggleFlipVertical()
 {
     const EditState before = m_state;
     m_state.flipV = !m_state.flipV;
+    const bool swappedAxes = (m_state.rotation == 90 || m_state.rotation == 270);
+    transformOverlaysAndCrop([swappedAxes](const QPointF &p) {
+        return swappedAxes ? QPointF(1.0 - p.x(), p.y()) : QPointF(p.x(), 1.0 - p.y());
+    }, false);
     pushUndoSnapshot(before);
     emit parametersChanged();
     renderPreviewNow();
@@ -262,17 +351,28 @@ void PhotoEditor::resetCrop()
     setCropRect(0.0, 0.0, 1.0, 1.0);
 }
 
+QPointF PhotoEditor::mapViewToFrame(qreal normX, qreal normY) const
+{
+    const qreal cx = std::clamp(normX, 0.0, 1.0);
+    const qreal cy = std::clamp(normY, 0.0, 1.0);
+    if (m_cropMode)
+        return QPointF(cx, cy);
+    return QPointF(std::clamp(m_state.cropX + cx * m_state.cropW, 0.0, 1.0),
+                   std::clamp(m_state.cropY + cy * m_state.cropH, 0.0, 1.0));
+}
+
 void PhotoEditor::beginStroke(const QString &tool, const QColor &color, qreal width, qreal normX, qreal normY)
 {
     m_batchStartState = m_state;
     m_batchActive = true;
     m_drawingStroke = true;
 
+    const qreal viewScale = m_cropMode ? 1.0 : std::min(m_state.cropW, m_state.cropH);
     MarkupStroke stroke;
     stroke.tool = tool.toLower();
     stroke.color = color;
-    stroke.width = std::clamp(width, 0.004, 0.06);
-    stroke.points.append(QPointF(std::clamp(normX, 0.0, 1.0), std::clamp(normY, 0.0, 1.0)));
+    stroke.width = std::clamp(width * viewScale, 0.002, 0.06);
+    stroke.points.append(mapViewToFrame(normX, normY));
     m_state.strokes.append(stroke);
 
     emit parametersChanged();
@@ -284,7 +384,7 @@ void PhotoEditor::extendStroke(qreal normX, qreal normY)
     if (!m_drawingStroke || m_state.strokes.isEmpty())
         return;
 
-    const QPointF pt(std::clamp(normX, 0.0, 1.0), std::clamp(normY, 0.0, 1.0));
+    const QPointF pt = mapViewToFrame(normX, normY);
     MarkupStroke &stroke = m_state.strokes.last();
 
     if (stroke.tool == QLatin1String("arrow") || stroke.tool == QLatin1String("rect")) {
@@ -315,11 +415,12 @@ void PhotoEditor::addTextAnnotation(const QString &text, const QColor &color, qr
         return;
 
     const EditState before = m_state;
+    const qreal heightScale = m_cropMode ? 1.0 : m_state.cropH;
     TextAnnotation label;
     label.text = text.trimmed();
     label.color = color;
-    label.position = QPointF(std::clamp(normX, 0.05, 0.95), std::clamp(normY, 0.05, 0.95));
-    label.size = std::clamp(size, 0.025, 0.14);
+    label.position = mapViewToFrame(std::clamp(normX, 0.05, 0.95), std::clamp(normY, 0.05, 0.95));
+    label.size = std::clamp(size * heightScale, 0.015, 0.14);
     m_state.texts.append(label);
 
     pushUndoSnapshot(before);
@@ -340,12 +441,72 @@ void PhotoEditor::clearMarkup()
     renderPreviewNow();
 }
 
+QImage PhotoEditor::applyResizeOption(const QImage &src, const QString &resizeMode)
+{
+    if (src.isNull())
+        return src;
+    const QString mode = resizeMode.toLower();
+    if (mode == QLatin1String("50%")) {
+        return src.scaled(std::max(1, src.width() / 2),
+                          std::max(1, src.height() / 2),
+                          Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    if (mode == QLatin1String("1080p") && (src.width() > 1920 || src.height() > 1920)) {
+        return src.scaled(1920, 1920, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    return src;
+}
+
+bool PhotoEditor::writeEncodedAtomically(const QImage &image, const QString &targetPath,
+                                         const QString &ext, int quality) const
+{
+    if (image.isNull() || targetPath.isEmpty())
+        return false;
+
+    const QString fmt = ext.toLower();
+    if (!isFormatWritable(fmt))
+        return false;
+
+    const bool isJpeg = (fmt == QLatin1String("jpg") || fmt == QLatin1String("jpeg"));
+    const int clampedQuality = (fmt == QLatin1String("png") || fmt == QLatin1String("bmp"))
+        ? -1
+        : std::clamp(quality, 50, 100);
+
+    QByteArray encoded;
+    {
+        QBuffer buffer(&encoded);
+        if (!buffer.open(QIODevice::WriteOnly))
+            return false;
+        QImageWriter writer(&buffer, fmt.toLatin1());
+        if (clampedQuality >= 0)
+            writer.setQuality(clampedQuality);
+        if (!writer.write(image))
+            return false;
+    }
+
+    if (isJpeg && !m_sourcePath.isEmpty()) {
+        const QByteArray exifSeg = ExifParser::extractExifSegment(
+            m_sourcePath, image.width(), image.height());
+        if (!exifSeg.isEmpty())
+            encoded = ExifParser::injectExifSegment(encoded, exifSeg);
+    }
+
+    QSaveFile saveFile(targetPath);
+    if (!saveFile.open(QIODevice::WriteOnly))
+        return false;
+    if (saveFile.write(encoded) != encoded.size()) {
+        saveFile.cancelWriting();
+        return false;
+    }
+    return saveFile.commit();
+}
+
 QString PhotoEditor::saveCopy()
 {
     const QFileInfo fi(m_sourcePath);
     QString ext = fi.suffix().toLower();
-    if (ext != QLatin1String("jpg") && ext != QLatin1String("jpeg")
-        && ext != QLatin1String("png") && ext != QLatin1String("webp")) {
+    if (!isFormatWritable(ext) || (ext != QLatin1String("jpg") && ext != QLatin1String("jpeg")
+                                   && ext != QLatin1String("png") && ext != QLatin1String("webp"))) {
         ext = QStringLiteral("jpg");
     }
     return saveCopyWithOptions(ext, QStringLiteral("original"), 92);
@@ -356,25 +517,18 @@ QString PhotoEditor::saveCopyWithOptions(const QString &format, const QString &r
     if (m_originalFull.isNull() || m_sourcePath.isEmpty())
         return {};
 
-    QImage output = ImagePipeline::applyAll(m_originalFull, m_state, true);
-    if (output.isNull())
-        return {};
-
-    // Apply optional resize before saving.
-    const QString mode = resizeMode.toLower();
-    if (mode == QLatin1String("50%")) {
-        output = output.scaled(std::max(1, output.width() / 2),
-                               std::max(1, output.height() / 2),
-                               Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    } else if (mode == QLatin1String("1080p") && (output.width() > 1920 || output.height() > 1920)) {
-        output = output.scaled(1920, 1920, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    }
-
     QString ext = format.toLower();
     if (ext == QLatin1String("jpeg"))
         ext = QStringLiteral("jpg");
     if (ext != QLatin1String("jpg") && ext != QLatin1String("png") && ext != QLatin1String("webp"))
         ext = QStringLiteral("jpg");
+    if (!isFormatWritable(ext))
+        return {};
+
+    QImage output = ImagePipeline::applyAll(m_originalFull, m_state, true);
+    output = applyResizeOption(output, resizeMode);
+    if (output.isNull())
+        return {};
 
     const QFileInfo fi(m_sourcePath);
     const QString dir = fi.absolutePath();
@@ -387,8 +541,7 @@ QString PhotoEditor::saveCopyWithOptions(const QString &format, const QString &r
         ++counter;
     }
 
-    const int clampedQuality = (ext == QLatin1String("png")) ? -1 : std::clamp(quality, 50, 100);
-    if (!output.save(targetPath, nullptr, clampedQuality))
+    if (!writeEncodedAtomically(output, targetPath, ext, quality))
         return {};
 
     return targetPath;
@@ -396,18 +549,23 @@ QString PhotoEditor::saveCopyWithOptions(const QString &format, const QString &r
 
 bool PhotoEditor::saveOverwrite()
 {
-    if (m_originalFull.isNull() || m_sourcePath.isEmpty())
-        return false;
+    return saveOverwriteWithOptions(QStringLiteral("original"), 92);
+}
 
-    const QImage output = ImagePipeline::applyAll(m_originalFull, m_state, true);
-    if (output.isNull())
+bool PhotoEditor::saveOverwriteWithOptions(const QString &resizeMode, int quality)
+{
+    if (m_originalFull.isNull() || m_sourcePath.isEmpty() || !canOverwrite())
         return false;
 
     const QFileInfo fi(m_sourcePath);
     const QString ext = fi.suffix().toLower();
-    const int quality = (ext == QLatin1String("jpg") || ext == QLatin1String("jpeg") || ext == QLatin1String("webp")) ? 92 : -1;
 
-    if (!output.save(m_sourcePath, nullptr, quality))
+    QImage output = ImagePipeline::applyAll(m_originalFull, m_state, true);
+    output = applyResizeOption(output, resizeMode);
+    if (output.isNull())
+        return false;
+
+    if (!writeEncodedAtomically(output, m_sourcePath, ext, quality))
         return false;
 
     loadImage(m_sourcePath);
@@ -444,19 +602,126 @@ void PhotoEditor::scheduleRender()
     m_renderTimer.start();
 }
 
+void PhotoEditor::startAsyncRender()
+{
+    if (m_previewBase.isNull())
+        return;
+
+    if (m_asyncBusy) {
+        m_asyncPending = true;
+        return;
+    }
+
+    m_asyncBusy = true;
+    m_asyncPending = false;
+
+    const QImage base = m_previewBase;
+    const EditState state = m_state;
+    const bool applyCrop = !m_cropMode;
+    const quint64 gen = ++m_renderGeneration;
+    const int imgId = m_imageId;
+
+    const bool needGeom = (m_cachedGeomImageId != imgId)
+        || (m_cachedGeomRot != state.rotation)
+        || !EditState::nearZero(m_cachedGeomStraight - state.straightenAngle)
+        || (m_cachedGeomFlipH != state.flipH)
+        || (m_cachedGeomFlipV != state.flipV)
+        || (m_cachedGeomApplyCrop != applyCrop)
+        || (applyCrop && (!EditState::nearZero(m_cachedGeomCropX - state.cropX)
+                          || !EditState::nearZero(m_cachedGeomCropY - state.cropY)
+                          || !EditState::nearZero(m_cachedGeomCropW - state.cropW)
+                          || !EditState::nearZero(m_cachedGeomCropH - state.cropH)));
+
+    m_renderPool.start([this, base, state, applyCrop, gen, imgId, needGeom]() {
+        QImage rendered = ImagePipeline::applyAll(base, state, applyCrop);
+        QImage origGeom;
+        if (needGeom)
+            origGeom = ImagePipeline::applyGeometry(base, state, applyCrop);
+
+        QMetaObject::invokeMethod(this, [this, rendered, origGeom, state, applyCrop, gen, imgId, needGeom]() {
+            m_asyncBusy = false;
+            if (imgId != m_imageId)
+                return;
+
+            if (gen == m_renderGeneration || !m_asyncPending) {
+                {
+                    QMutexLocker locker(&m_imageMutex);
+                    m_previewRendered = rendered;
+                    if (needGeom)
+                        m_originalRendered = origGeom;
+                }
+                if (needGeom) {
+                    m_cachedGeomImageId = imgId;
+                    m_cachedGeomRot = state.rotation;
+                    m_cachedGeomStraight = state.straightenAngle;
+                    m_cachedGeomFlipH = state.flipH;
+                    m_cachedGeomFlipV = state.flipV;
+                    m_cachedGeomApplyCrop = applyCrop;
+                    m_cachedGeomCropX = state.cropX;
+                    m_cachedGeomCropY = state.cropY;
+                    m_cachedGeomCropW = state.cropW;
+                    m_cachedGeomCropH = state.cropH;
+                }
+                m_previewWidth = rendered.width();
+                m_previewHeight = rendered.height();
+                ++m_revision;
+                emit revisionChanged();
+            }
+
+            if (m_asyncPending)
+                startAsyncRender();
+        }, Qt::QueuedConnection);
+    });
+}
+
 void PhotoEditor::renderPreviewNow()
 {
     if (m_previewBase.isNull())
         return;
 
+    m_renderTimer.stop();
+    m_renderPool.clear();
+    m_renderPool.waitForDone();
+    m_asyncBusy = false;
+    m_asyncPending = false;
+    ++m_renderGeneration;
+
     const bool applyCrop = !m_cropMode;
     QImage rendered = ImagePipeline::applyAll(m_previewBase, m_state, applyCrop);
-    QImage origGeom = ImagePipeline::applyGeometry(m_previewBase, m_state, applyCrop);
+
+    const bool needGeom = (m_cachedGeomImageId != m_imageId)
+        || (m_cachedGeomRot != m_state.rotation)
+        || !EditState::nearZero(m_cachedGeomStraight - m_state.straightenAngle)
+        || (m_cachedGeomFlipH != m_state.flipH)
+        || (m_cachedGeomFlipV != m_state.flipV)
+        || (m_cachedGeomApplyCrop != applyCrop)
+        || (applyCrop && (!EditState::nearZero(m_cachedGeomCropX - m_state.cropX)
+                          || !EditState::nearZero(m_cachedGeomCropY - m_state.cropY)
+                          || !EditState::nearZero(m_cachedGeomCropW - m_state.cropW)
+                          || !EditState::nearZero(m_cachedGeomCropH - m_state.cropH)));
+
+    QImage origGeom;
+    if (needGeom)
+        origGeom = ImagePipeline::applyGeometry(m_previewBase, m_state, applyCrop);
 
     {
         QMutexLocker locker(&m_imageMutex);
         m_previewRendered = rendered;
-        m_originalRendered = origGeom;
+        if (needGeom)
+            m_originalRendered = origGeom;
+    }
+
+    if (needGeom) {
+        m_cachedGeomImageId = m_imageId;
+        m_cachedGeomRot = m_state.rotation;
+        m_cachedGeomStraight = m_state.straightenAngle;
+        m_cachedGeomFlipH = m_state.flipH;
+        m_cachedGeomFlipV = m_state.flipV;
+        m_cachedGeomApplyCrop = applyCrop;
+        m_cachedGeomCropX = m_state.cropX;
+        m_cachedGeomCropY = m_state.cropY;
+        m_cachedGeomCropW = m_state.cropW;
+        m_cachedGeomCropH = m_state.cropH;
     }
 
     m_previewWidth = rendered.width();
@@ -475,7 +740,6 @@ QImage EditorImageProvider::requestImage(const QString &id, QSize *size, const Q
 {
     QImage img;
     if (m_editor) {
-        // Strip query string (?r=... or ?id=...)
         const int qPos = id.indexOf(QLatin1Char('?'));
         const QString cleanId = (qPos >= 0) ? id.left(qPos) : id;
 

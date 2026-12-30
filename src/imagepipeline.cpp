@@ -87,7 +87,6 @@ QImage applyUnsharpMask(const QImage &src, float amount, bool midtoneOnly)
 
             float k = amount;
             if (midtoneOnly) {
-                // Weight strongest around 50% luminance to boost midtone micro-contrast.
                 const float luma = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255.0f;
                 const float midWeight = 1.0f - std::abs(luma - 0.5f) * 2.0f;
                 k *= std::max(0.15f, midWeight);
@@ -102,69 +101,77 @@ QImage applyUnsharpMask(const QImage &src, float amount, bool midtoneOnly)
     return dst;
 }
 
-// Pixelates circular brush stamps along a mosaic stroke (ideal for hiding faces/text).
-void applyMosaicStroke(QImage &img, const MarkupStroke &stroke)
-{
-    if (stroke.points.isEmpty())
-        return;
-
-    const int w = img.width();
-    const int h = img.height();
-    const int minDim = std::min(w, h);
-    const int radius = std::max(8, int(std::lround(stroke.width * minDim * 1.4)));
-    const int blockSize = std::max(6, minDim / 48);
-
-    // Precompute a pixelated copy of the image once per stroke for clean aligned mosaic blocks.
-    const int smallW = std::max(1, w / blockSize);
-    const int smallH = std::max(1, h / blockSize);
-    QImage pixelated = img.scaled(smallW, smallH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-                          .scaled(w, h, Qt::IgnoreAspectRatio, Qt::FastTransformation);
-
-    // Build a mask along the stroke path so overlapping stamps look smooth.
-    QImage mask(w, h, QImage::Format_Alpha8);
-    mask.fill(0);
-    {
-        QPainter mp(&mask);
-        mp.setRenderHint(QPainter::Antialiasing, true);
-        QPen pen(Qt::white, radius * 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-        mp.setPen(pen);
-        if (stroke.points.size() == 1) {
-            const QPointF p(stroke.points[0].x() * w, stroke.points[0].y() * h);
-            mp.drawPoint(p);
-        } else {
-            QPainterPath path;
-            path.moveTo(stroke.points[0].x() * w, stroke.points[0].y() * h);
-            for (int i = 1; i < stroke.points.size(); ++i)
-                path.lineTo(stroke.points[i].x() * w, stroke.points[i].y() * h);
-            mp.drawPath(path);
-        }
-    }
-
-    for (int y = 0; y < h; ++y) {
-        const uchar *mLine = mask.constScanLine(y);
-        const QRgb *pLine = reinterpret_cast<const QRgb *>(pixelated.constScanLine(y));
-        QRgb *dstLine = reinterpret_cast<QRgb *>(img.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            if (mLine[x] > 127)
-                dstLine[x] = pLine[x];
-        }
-    }
-}
-
-// Paints pen, highlighter, arrow, rectangle, and text annotations onto the image.
-void applyMarkupOverlays(QImage &img, const EditState &state)
+// Paints mosaic, pen, highlighter, arrow, rectangle, and text annotations onto the image.
+// Strokes & texts are stored in uncropped post-rotation normalized coordinates [0..1]x[0..1],
+// and mapped through (viewX, viewY, viewW, viewH) so markup stays anchored to image features
+// whether cropped or viewing the full uncropped Transform canvas.
+void applyMarkupOverlays(QImage &img, const EditState &state,
+                         qreal viewX, qreal viewY, qreal viewW, qreal viewH)
 {
     if (state.strokes.isEmpty() && state.texts.isEmpty())
         return;
 
     const int w = img.width();
     const int h = img.height();
-    const qreal minDim = std::min(w, h);
+    const qreal safeW = std::max(0.01, viewW);
+    const qreal safeH = std::max(0.01, viewH);
+    const qreal fullW = w / safeW;
+    const qreal fullH = h / safeH;
+    const qreal fullMinDim = std::min(fullW, fullH);
 
-    // 1. Apply mosaic strokes first so drawings/text can sit cleanly on top.
+    auto mapPt = [&](const QPointF &pt) -> QPointF {
+        return QPointF(((pt.x() - viewX) / safeW) * w,
+                       ((pt.y() - viewY) / safeH) * h);
+    };
+
+    // 1. Coalesce all mosaic strokes into a single pixelated pass + single Alpha8 mask.
+    bool hasMosaic = false;
     for (const MarkupStroke &stroke : state.strokes) {
-        if (stroke.tool == QLatin1String("mosaic"))
-            applyMosaicStroke(img, stroke);
+        if (stroke.tool == QLatin1String("mosaic") && !stroke.points.isEmpty()) {
+            hasMosaic = true;
+            break;
+        }
+    }
+
+    if (hasMosaic) {
+        const int blockSize = std::max(6, int(std::lround(fullMinDim / 48.0)));
+        const int smallW = std::max(1, w / blockSize);
+        const int smallH = std::max(1, h / blockSize);
+        const QImage pixelated = img.scaled(smallW, smallH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                                     .scaled(w, h, Qt::IgnoreAspectRatio, Qt::FastTransformation);
+
+        QImage mask(w, h, QImage::Format_Alpha8);
+        mask.fill(0);
+        {
+            QPainter mp(&mask);
+            mp.setRenderHint(QPainter::Antialiasing, true);
+            for (const MarkupStroke &stroke : state.strokes) {
+                if (stroke.tool != QLatin1String("mosaic") || stroke.points.isEmpty())
+                    continue;
+                const qreal radius = std::max(4.0, stroke.width * fullMinDim * 1.4);
+                QPen pen(Qt::white, radius * 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+                mp.setPen(pen);
+                if (stroke.points.size() == 1) {
+                    mp.drawPoint(mapPt(stroke.points[0]));
+                } else {
+                    QPainterPath path;
+                    path.moveTo(mapPt(stroke.points[0]));
+                    for (int i = 1; i < stroke.points.size(); ++i)
+                        path.lineTo(mapPt(stroke.points[i]));
+                    mp.drawPath(path);
+                }
+            }
+        }
+
+        for (int y = 0; y < h; ++y) {
+            const uchar *mLine = mask.constScanLine(y);
+            const QRgb *pLine = reinterpret_cast<const QRgb *>(pixelated.constScanLine(y));
+            QRgb *dstLine = reinterpret_cast<QRgb *>(img.scanLine(y));
+            for (int x = 0; x < w; ++x) {
+                if (mLine[x] > 127)
+                    dstLine[x] = pLine[x];
+            }
+        }
     }
 
     // 2. Paint vector strokes & text.
@@ -177,7 +184,7 @@ void applyMarkupOverlays(QImage &img, const EditState &state)
             continue;
 
         QColor c = stroke.color;
-        qreal penWidth = std::max(2.0, stroke.width * minDim);
+        qreal penWidth = std::max(2.0, stroke.width * fullMinDim);
         if (stroke.tool == QLatin1String("highlighter")) {
             c.setAlphaF(0.42);
             penWidth *= 2.4;
@@ -189,21 +196,19 @@ void applyMarkupOverlays(QImage &img, const EditState &state)
 
         if (stroke.tool == QLatin1String("pen") || stroke.tool == QLatin1String("highlighter")) {
             if (stroke.points.size() == 1) {
-                painter.drawPoint(QPointF(stroke.points[0].x() * w, stroke.points[0].y() * h));
+                painter.drawPoint(mapPt(stroke.points[0]));
             } else {
                 QPainterPath path;
-                path.moveTo(stroke.points[0].x() * w, stroke.points[0].y() * h);
+                path.moveTo(mapPt(stroke.points[0]));
                 for (int i = 1; i < stroke.points.size(); ++i)
-                    path.lineTo(stroke.points[i].x() * w, stroke.points[i].y() * h);
+                    path.lineTo(mapPt(stroke.points[i]));
                 painter.drawPath(path);
             }
         } else if (stroke.tool == QLatin1String("rect") && stroke.points.size() >= 2) {
-            const QPointF p1(stroke.points.first().x() * w, stroke.points.first().y() * h);
-            const QPointF p2(stroke.points.last().x() * w, stroke.points.last().y() * h);
-            painter.drawRect(QRectF(p1, p2).normalized());
+            painter.drawRect(QRectF(mapPt(stroke.points.first()), mapPt(stroke.points.last())).normalized());
         } else if (stroke.tool == QLatin1String("arrow") && stroke.points.size() >= 2) {
-            const QPointF p1(stroke.points.first().x() * w, stroke.points.first().y() * h);
-            const QPointF p2(stroke.points.last().x() * w, stroke.points.last().y() * h);
+            const QPointF p1 = mapPt(stroke.points.first());
+            const QPointF p2 = mapPt(stroke.points.last());
             painter.drawLine(p1, p2);
 
             const double angle = std::atan2(p2.y() - p1.y(), p2.x() - p1.x());
@@ -221,17 +226,16 @@ void applyMarkupOverlays(QImage &img, const EditState &state)
         if (label.text.trimmed().isEmpty())
             continue;
         QFont font(QStringLiteral("Lato"));
-        font.setPixelSize(std::max(14, int(std::lround(label.size * h))));
+        font.setPixelSize(std::max(12, int(std::lround(label.size * fullH))));
         font.setBold(true);
         painter.setFont(font);
 
-        const QPointF center(label.position.x() * w, label.position.y() * h);
+        const QPointF center = mapPt(label.position);
         const QFontMetrics fm(font);
         const QRect textRect = fm.boundingRect(label.text);
         const QPointF drawPos(center.x() - textRect.width() / 2.0,
                               center.y() + textRect.height() / 3.0);
 
-        // Subtle dark drop shadow keeps text legible over any photo.
         painter.setPen(QColor(0, 0, 0, 170));
         painter.drawText(drawPos + QPointF(2, 2), label.text);
         painter.setPen(label.color);
@@ -268,7 +272,6 @@ QImage applyGeometry(const QImage &src, const EditState &state, bool applyCrop)
         const double cosA = std::cos(rad);
         const double sinA = std::sin(rad);
 
-        // Scale needed so the original aspect-ratio frame stays completely filled.
         const double scaleW = (w * cosA + h * sinA) / w;
         const double scaleH = (w * sinA + h * cosA) / h;
         const double zoom = std::max(scaleW, scaleH);
@@ -349,12 +352,10 @@ QImage applyAll(const QImage &src, const EditState &state, bool applyCrop)
                 float g = qGreen(px) / 255.0f;
                 float b = qBlue(px) / 255.0f;
 
-                // Exposure & brightness
                 r = r * exposureGain + brightOffset;
                 g = g * exposureGain + brightOffset;
                 b = b * exposureGain + brightOffset;
 
-                // Black point (crushes or lifts deepest shadows)
                 if (blackAmt != 0.0f) {
                     const float denom = std::max(0.15f, 1.0f - blackAmt);
                     r = (r - blackAmt) / denom;
@@ -362,12 +363,10 @@ QImage applyAll(const QImage &src, const EditState &state, bool applyCrop)
                     b = (b - blackAmt) / denom;
                 }
 
-                // Contrast around midpoint
                 r = (r - 0.5f) * contrastFactor + 0.5f;
                 g = (g - 0.5f) * contrastFactor + 0.5f;
                 b = (b - 0.5f) * contrastFactor + 0.5f;
 
-                // Highlights & shadows
                 if (highAmt != 0.0f || shadAmt != 0.0f) {
                     const float luma = clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
                     const float shadowMask = (1.0f - luma) * (1.0f - luma);
@@ -378,14 +377,12 @@ QImage applyAll(const QImage &src, const EditState &state, bool applyCrop)
                     b += delta;
                 }
 
-                // Warmth (blue <-> amber) & Tint (green <-> magenta)
                 if (warmthAmt != 0.0f || tintAmt != 0.0f) {
                     r += warmthAmt + tintAmt * 0.5f;
                     g += warmthAmt * 0.2f - tintAmt;
                     b += -warmthAmt + tintAmt * 0.5f;
                 }
 
-                // Vibrance: boosts muted colors more than already-saturated colors
                 if (vibranceAmt != 0.0f) {
                     const float maxC = std::max({r, g, b});
                     const float minC = std::min({r, g, b});
@@ -397,7 +394,6 @@ QImage applyAll(const QImage &src, const EditState &state, bool applyCrop)
                     b = luma + (b - luma) * boost;
                 }
 
-                // Saturation
                 if (satFactor != 1.0f) {
                     const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
                     r = luma + (r - luma) * satFactor;
@@ -405,11 +401,9 @@ QImage applyAll(const QImage &src, const EditState &state, bool applyCrop)
                     b = luma + (b - luma) * satFactor;
                 }
 
-                // Named filter preset
                 if (hasFilter)
                     applyFilterPreset(state.filterName, r, g, b);
 
-                // Vignette
                 if (vigAmt > 0.0f) {
                     const float nx = float(x) * invHalfW - 1.0f;
                     const float dist2 = nx * nx + ny2;
@@ -430,7 +424,11 @@ QImage applyAll(const QImage &src, const EditState &state, bool applyCrop)
     if (state.sharpness > 0.001)
         img = applyUnsharpMask(img, float(state.sharpness) * 1.6f, false);
 
-    applyMarkupOverlays(img, state);
+    const qreal vx = applyCrop ? state.cropX : 0.0;
+    const qreal vy = applyCrop ? state.cropY : 0.0;
+    const qreal vw = applyCrop ? state.cropW : 1.0;
+    const qreal vh = applyCrop ? state.cropH : 1.0;
+    applyMarkupOverlays(img, state, vx, vy, vw, vh);
     return img;
 }
 
@@ -465,7 +463,6 @@ EditState computeAutoEnhance(const QImage &src, const EditState &current)
     if (src.isNull())
         return next;
 
-    // Analyze luminance histogram on a small sample to keep Auto Enhance instant.
     QImage sample = (src.width() > 256 || src.height() > 256)
         ? src.scaled(256, 256, Qt::KeepAspectRatio, Qt::FastTransformation)
         : src;
@@ -493,7 +490,6 @@ EditState computeAutoEnhance(const QImage &src, const EditState &current)
     if (total <= 0)
         return next;
 
-    // Find 2nd and 98th percentile luminance to measure dynamic range.
     int acc = 0;
     int lowBin = 0;
     int highBin = 255;
@@ -509,7 +505,6 @@ EditState computeAutoEnhance(const QImage &src, const EditState &current)
     const double meanSat = satSum / double(total);
     const double spread = (highBin - lowBin) / 255.0;
 
-    // Gentle, natural-looking auto corrections.
     next.brightness = std::clamp((0.50 - meanLuma) * 0.55, -0.30, 0.35);
     next.contrast = std::clamp((0.88 - spread) * 0.65, 0.05, 0.40);
     next.shadows = (lowBin < 18 && meanLuma < 0.48) ? 0.22 : 0.08;

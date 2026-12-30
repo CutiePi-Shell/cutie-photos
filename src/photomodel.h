@@ -5,6 +5,7 @@
 #include <QDateTime>
 #include <QFileSystemWatcher>
 #include <QHash>
+#include <QPair>
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
@@ -20,6 +21,7 @@ struct PhotoEntry {
     QString folder;
     QString dateSection;
     QDateTime lastModified;
+    QDateTime captureDate;
     qint64 fileSize = 0;
     int revision = 0;
     bool isFavorite = false;
@@ -30,11 +32,11 @@ class PhotoModel : public QAbstractListModel
 {
     Q_OBJECT
     Q_PROPERTY(int count READ rowCount NOTIFY countChanged)
-    Q_PROPERTY(int totalCount READ totalCount NOTIFY countChanged)
-    Q_PROPERTY(int picturesCount READ picturesCount NOTIFY countChanged)
-    Q_PROPERTY(int downloadsCount READ downloadsCount NOTIFY countChanged)
-    Q_PROPERTY(int favoritesCount READ favoritesCount NOTIFY countChanged)
-    Q_PROPERTY(int trashCount READ trashCount NOTIFY countChanged)
+    Q_PROPERTY(int totalCount READ totalCount NOTIFY statsChanged)
+    Q_PROPERTY(int picturesCount READ picturesCount NOTIFY statsChanged)
+    Q_PROPERTY(int downloadsCount READ downloadsCount NOTIFY statsChanged)
+    Q_PROPERTY(int favoritesCount READ favoritesCount NOTIFY statsChanged)
+    Q_PROPERTY(int trashCount READ trashCount NOTIFY statsChanged)
 
     // Filter: "all", "pictures", "downloads", "favorites", "trash", or "album:<name>"
     Q_PROPERTY(QString folderFilter READ folderFilter WRITE setFolderFilter NOTIFY folderFilterChanged)
@@ -115,6 +117,7 @@ public:
 
 signals:
     void countChanged();
+    void statsChanged();
     void folderFilterChanged();
     void searchQueryChanged();
     void sortChanged();
@@ -124,10 +127,15 @@ private:
     void loadMetadata();
     void saveMetadata() const;
     QString trashDirPath() const;
+    static QString sanitizeAlbumName(const QString &name);
 
-    void rebuildFilteredList();
+    void rebuildFilteredList(bool forceReset = false);
+    void applyFilteredEntries(QVector<PhotoEntry> &&next, bool forceReset);
     void scanDirectory(const QString &rootPath, const QString &folderLabel, bool isTrash,
-                       QVector<PhotoEntry> &outEntries, QSet<QString> &seenCanonical);
+                       QVector<PhotoEntry> &outEntries, QSet<QString> &seenCanonical,
+                       QStringList &watchedDirs);
+    QDateTime resolveCaptureDate(const QString &filePath, const QString &ext,
+                                 const QDateTime &lastModified);
     static QString formatFileSize(qint64 bytes);
     static QString computeDateSection(const QDateTime &dt);
 
@@ -135,6 +143,7 @@ private:
     QVector<PhotoEntry> m_trashEntries;
     QVector<PhotoEntry> m_filteredEntries;
     QHash<QString, int> m_revisions;
+    QHash<QString, QPair<qint64, QDateTime>> m_exifDateCache;
 
     // Persisted user metadata
     QSet<QString> m_favorites;
