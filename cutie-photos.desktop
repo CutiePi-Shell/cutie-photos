@@ -1,0 +1,12 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Version=1.2
+Type=Application
+Name=Photos
+Exec=/usr/bin/cutie-photos
+TryExec=/usr/bin/cutie-photos
+Icon=cutie-photos
+Terminal=false
+StartupNotify=false
+Comment=Photo viewer and editor for Cutie Shell
+Categories=Graphics;Photography;Viewer;

@@ -1,0 +1,15 @@
+<RCC>
+    <qresource prefix="/">
+        <file>main.qml</file>
+        <file>GalleryPage.qml</file>
+        <file>ZoomablePhoto.qml</file>
+        <file>PhotoViewerPage.qml</file>
+        <file>PhotoDetailsDialog.qml</file>
+        <file>PhotoEditorPage.qml</file>
+        <file>EditorAdjustPanel.qml</file>
+        <file>EditorFilterPanel.qml</file>
+        <file>EditorTransformPanel.qml</file>
+        <file>EditorMarkupPanel.qml</file>
+        <file>EditorExportDialog.qml</file>
+    </qresource>
+</RCC>
