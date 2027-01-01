@@ -15,6 +15,7 @@ Item {
     property real dismissOffsetY: 0.0
 
     readonly property bool isZoomed: zoomScale > 1.01
+    readonly property bool isPinching: pinchHandler.active
     readonly property bool isDismissDragging: dismissDragHandler.active
 
     signal singleTapped()
@@ -140,6 +141,7 @@ Item {
         target: null
         minimumRotation: 0
         maximumRotation: 0
+        grabPermissions: PointerHandler.CanTakeOverFromAnything
 
         property real startScale: 1.0
         property real startPanX: 0.0
@@ -149,6 +151,8 @@ Item {
         onActiveChanged: {
             if (active) {
                 zoomAnim.stop()
+                if (zoomRoot.dismissOffsetY > 0)
+                    dismissBounceAnim.start()
                 startScale = zoomRoot.zoomScale
                 startPanX = zoomRoot.panX
                 startPanY = zoomRoot.panY
@@ -182,7 +186,7 @@ Item {
     DragHandler {
         id: panHandler
         target: null
-        enabled: zoomRoot.isZoomed
+        enabled: zoomRoot.isZoomed && !pinchHandler.active
         minimumPointCount: 1
         maximumPointCount: 1
 
@@ -210,7 +214,7 @@ Item {
     DragHandler {
         id: dismissDragHandler
         target: null
-        enabled: !zoomRoot.isZoomed
+        enabled: !zoomRoot.isZoomed && !pinchHandler.active
         xAxis.enabled: false
         yAxis.enabled: true
         minimumPointCount: 1

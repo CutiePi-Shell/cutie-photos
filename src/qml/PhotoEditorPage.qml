@@ -81,7 +81,15 @@ Item {
             requestClose()
     }
 
-    Rectangle { anchors.fill: parent; color: "#0b0b0d" }
+    Rectangle {
+        anchors.fill: parent
+        color: "#0b0b0d"
+
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.AllButtons
+        }
+    }
 
     ColumnLayout {
         anchors.fill: parent

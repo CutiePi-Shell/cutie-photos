@@ -28,6 +28,7 @@ Item {
         ? photoModel.get(currentIndex)
         : ({})
     readonly property bool currentZoomed: photoPager.currentItem ? photoPager.currentItem.isZoomed : false
+    readonly property bool currentPinching: photoPager.currentItem ? photoPager.currentItem.isPinching : false
     readonly property bool inTrash: !!currentPhoto.isTrashed
 
     signal closed()
@@ -54,6 +55,8 @@ Item {
 
         photoPager.positionViewAtIndex(index, ListView.Center)
         photoPager.currentIndex = index
+        if (photoPager.currentItem)
+            photoPager.currentItem.resetZoom(false)
 
         heroImage.x = rect.x
         heroImage.y = rect.y
@@ -177,6 +180,11 @@ Item {
         color: "#0b0b0d"
         readonly property real dragFade: Math.max(0.15, 1.0 - viewerRoot.dismissDragY / 360.0)
         opacity: 1.0
+
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.AllButtons
+        }
     }
 
     // Hero image shown only during zoom-in animation
@@ -210,8 +218,9 @@ Item {
             highlightMoveDuration: 240
             boundsBehavior: Flickable.DragAndOvershootBounds
             cacheBuffer: width * 2
-            interactive: !viewerRoot.currentZoomed && !viewerRoot.menuOpen
-                         && !viewerRoot.detailsVisible && !viewerRoot.deleteConfirmVisible
+            interactive: !viewerRoot.currentZoomed && !viewerRoot.currentPinching
+                         && !viewerRoot.menuOpen && !viewerRoot.detailsVisible
+                         && !viewerRoot.deleteConfirmVisible
 
             model: photoModel
 
@@ -261,6 +270,7 @@ Item {
         anchors.right: parent.right
         height: 68
         visible: opacity > 0.01
+        enabled: viewerRoot.chromeVisible && !viewerRoot.slideshowActive
         opacity: (viewerRoot.chromeVisible && !viewerRoot.slideshowActive && viewerRoot.dismissDragY < 20)
             ? backdrop.opacity : 0.0
 
@@ -369,11 +379,17 @@ Item {
         anchors.bottom: parent.bottom
         height: 68
         visible: opacity > 0.01 && photoModel.count > 1
+        enabled: viewerRoot.chromeVisible && !viewerRoot.slideshowActive
         opacity: (viewerRoot.chromeVisible && !viewerRoot.slideshowActive && viewerRoot.dismissDragY < 20)
             ? backdrop.opacity : 0.0
         color: Qt.rgba(0, 0, 0, 0.58)
 
         Behavior on opacity { NumberAnimation { duration: 160 } }
+
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.AllButtons
+        }
 
         ListView {
             id: filmstrip

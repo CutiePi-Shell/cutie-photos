@@ -13,6 +13,7 @@ CutieWindow {
         id: galleryPage
         width: mainWindow.width
         height: mainWindow.height
+        enabled: !viewerPage.visible && !editorPage.visible
 
         onPhotoSelected: function(index, fileUrl, originRect) {
             viewerPage.openAt(index, fileUrl, originRect)
@@ -27,6 +28,7 @@ CutieWindow {
         id: viewerPage
         anchors.fill: parent
         z: 10
+        enabled: !editorPage.visible
 
         onEditRequested: function(filePath, photoIndex) {
             if (!editorPage.openForFile(filePath)) {
